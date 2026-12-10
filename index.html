@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Secure Notes</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121217">
+<meta name="description" content="Secure Notes: encrypted notes protected by a master password, PIN and recovery key. Works offline.">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{--bg:#121217;--card:#1e1e29;--card2:#24242f;--in:#2a2a35;--tx:#f2f2f6;--mu:#9a9aa8;--ac:#6152db;--gr:#339c5c;--rd:#d14040}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#app{max-width:560px;margin:0 auto;min-height:100%;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+.card{background:var(--card);border-radius:20px;padding:26px 22px;display:flex;flex-direction:column;gap:12px;margin-top:6vh}
+.logo{text-align:center}.logo img{width:72px;height:72px;border-radius:16px}
+h1{margin:0;text-align:center;font-size:1.65rem}h3{margin:0 0 4px;font-size:1.15rem}
+.sub{margin:0;text-align:center;color:var(--mu);font-size:.9rem}
+input,textarea{width:100%;background:var(--in);color:var(--tx);border:1px solid transparent;border-radius:12px;padding:14px 16px;font:inherit}
+input:focus,textarea:focus{outline:2px solid var(--ac)}
+textarea{min-height:46vh;resize:vertical}
+.b{background:var(--ac);color:#fff;border:0;border-radius:12px;padding:14px;font:inherit;font-weight:600;cursor:pointer}
+.b:disabled{opacity:.6}.b.g{background:#3a3a48}.b.r{background:var(--rd)}.b.s{padding:9px 14px;font-size:.9rem;border-radius:10px}
+.l{background:none;border:0;color:#8cb8ff;padding:8px;font:inherit;cursor:pointer}.l.r{color:#e06666;font-size:.85rem}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.top{display:flex;align-items:center;gap:8px;margin-bottom:12px}.top h2{flex:1;margin:0;font-size:1.3rem}
+.top .b{flex:none}
+.note{background:var(--card2);border-radius:14px;padding:14px;margin-top:10px;cursor:pointer}
+.note b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.note span{display:block;color:var(--mu);font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.note small{color:#7f7f8f;font-size:.75rem}
+.empty{text-align:center;color:var(--mu);padding:40px 0}
+.add{position:sticky;bottom:12px;width:100%;margin-top:14px}
+.ov{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:16px;z-index:9}
+.md{background:var(--card);border-radius:18px;padding:20px;width:100%;max-width:420px;display:flex;flex-direction:column;gap:10px;max-height:92vh;overflow:auto}
+.md p{margin:0;color:#cfcfda;white-space:pre-line}
+.key{font:700 1.4rem/1.3 ui-monospace,Consolas,monospace;color:#7fd99a;text-align:center;letter-spacing:.04em;padding:10px;background:var(--in);border-radius:12px;user-select:all}
+@media (prefers-reduced-motion:no-preference){.md{animation:p .15s ease-out}@keyframes p{from{transform:scale(.96);opacity:0}}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+const $=s=>document.querySelector(s),app=$("#app"),enc=new TextEncoder(),dec=new TextDecoder();
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const b64=b=>{b=new Uint8Array(b);let s="";for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(s)};
+const ub64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const rnd=n=>crypto.getRandomValues(new Uint8Array(n));
+const ITER=200000,ALPHA="ABCDEFGHJKLMNPQRSTUVWXYZ23456789",MINPW=6;
+let cfg={};try{cfg=JSON.parse(localStorage.getItem("sn_cfg")||"{}")}catch{}
+const saveCfg=()=>localStorage.setItem("sn_cfg",JSON.stringify(cfg));
+const S={dek:null,notes:[],q:""};
+
+/* ---- crypto: one random data key (DEK) encrypts notes; DEK is wrapped separately by password, PIN, recovery key ---- */
+async function kdf(secret,salt){const k=await crypto.subtle.importKey("raw",enc.encode(secret),"PBKDF2",false,["deriveKey"]);
+ return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:ITER,hash:"SHA-256"},k,{name:"AES-GCM",length:256},false,["encrypt","decrypt"])}
+async function wrap(dek,secret){const s=rnd(16),iv=rnd(12);
+ return{s:b64(s),iv:b64(iv),c:b64(await crypto.subtle.encrypt({name:"AES-GCM",iv},await kdf(secret,s),dek))}}
+async function unwrap(w,secret){try{return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:ub64(w.iv)},await kdf(secret,ub64(w.s)),ub64(w.c)))}catch{return null}}
+const dekKey=()=>crypto.subtle.importKey("raw",S.dek,"AES-GCM",false,["encrypt","decrypt"]);
+async function saveNotes(){const iv=rnd(12);
+ const c=await crypto.subtle.encrypt({name:"AES-GCM",iv},await dekKey(),enc.encode(JSON.stringify(S.notes)));
+ localStorage.setItem("sn_notes",JSON.stringify({iv:b64(iv),c:b64(c)}))}
+async function loadNotes(){const r=localStorage.getItem("sn_notes");if(!r)return[];
+ try{const o=JSON.parse(r);return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:ub64(o.iv)},await dekKey(),ub64(o.c))))}
+ catch{localStorage.setItem("sn_notes_bad",r);return[]}}
+const newRK=()=>{const a=rnd(16);let r="";a.forEach(x=>r+=ALPHA[x%32]);return r.match(/.{4}/g).join("-")};
+const normRK=t=>t.toUpperCase().replace(/[^A-Z0-9]/g,"");
+
+/* ---- attempt limiting (5 free tries, then 30s doubling, max 1h) ---- */
+async function tryUnlock(kind,secret,label){
+ const rem=Math.ceil(((cfg.until||0)-Date.now())/1000);
+ if(rem>0){await toast("Too many attempts",`Wait ${rem} seconds and try again.`);return null}
+ const dek=await unwrap(cfg.wraps[kind],secret);
+ if(dek){cfg.fails=0;cfg.until=0;saveCfg();return dek}
+ cfg.fails=(cfg.fails||0)+1;let m=`Incorrect ${label}.`;
+ if(cfg.fails>=5){const d=Math.min(30*2**(cfg.fails-5),3600);cfg.until=Date.now()+d*1000;m+=`\nLocked for ${d} seconds.`}
+ else m+=`\n${5-cfg.fails} attempts left before lockout.`;
+ saveCfg();await toast("Access denied",m);return null}
+
+/* ---- modals ---- */
+function modal(html,setup){return new Promise(res=>{const o=document.createElement("div");o.className="ov";
+ o.innerHTML=`<div class="md" role="dialog">${html}</div>`;document.body.append(o);
+ setup(o,v=>{o.remove();res(v)});const i=o.querySelector("input");if(i)i.focus()})}
+const toast=(t,m)=>modal(`<h3>${esc(t)}</h3><p>${esc(m)}</p><button class="b" id="ok">OK</button>`,(o,d)=>o.querySelector("#ok").onclick=()=>d());
+const ask=(t,m,hints,ok,type="password",danger)=>modal(`<h3>${esc(t)}</h3><p>${esc(m)}</p>${hints.map(h=>`<input type="${type}" placeholder="${esc(h)}" autocomplete="off" ${/PIN/.test(h)?'inputmode="numeric" maxlength="6"':""}>`).join("")}<div class="row"><button class="b g" id="no">Cancel</button><button class="b ${danger?"r":""}" id="ok">${esc(ok)}</button></div>`,
+ (o,d)=>{o.querySelector("#no").onclick=()=>d(null);o.querySelector("#ok").onclick=()=>d([...o.querySelectorAll("input")].map(i=>i.value.trim()))});
+const showRK=rk=>modal(`<h3>Save your recovery key</h3><p>Write it on paper and keep it safe. It is the only way to open your notes if you forget both password and PIN. It will not be shown again.</p><div class="key">${rk}</div><button class="b g" id="cp">Copy key</button><button class="b" id="ok">I have saved it</button>`,
+ (o,d)=>{o.querySelector("#cp").onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(rk);o.querySelector("#ok").onclick=()=>d()});
+
+/* ---- lock screen ---- */
+function lockView(){
+ const setup=!cfg.wraps;
+ app.innerHTML=`<div class="card"><div class="logo"><img src="icon-192.png" alt=""></div><h1>Secure Notes</h1>
+ <p class="sub">${setup?"Create master password":"Enter master password to unlock"}</p>
+ <input id="pw" type="password" placeholder="Master password" autocomplete="off">
+ ${setup?`<input id="pw2" type="password" placeholder="Confirm password" autocomplete="off"><input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="6-digit recovery PIN" autocomplete="off">`:""}
+ <button class="b" id="go">${setup?"Set up security":"Unlock"}</button>
+ ${setup?"":`<button class="l" id="fg">Forgot password or PIN?</button><button class="l r" id="rs">Forgot everything? Reset app</button>`}
+ <button class="l" id="rb">Restore from backup file</button><input id="rf" type="file" accept=".json" hidden></div>`;
+ const go=$("#go");
+ go.onclick=async()=>{const p=$("#pw").value.trim();
+  if(setup){const p2=$("#pw2").value.trim(),pn=$("#pin").value.trim();
+   if(p.length<MINPW)return toast("Check password",`Password must be at least ${MINPW} characters.`);
+   if(p!==p2)return toast("Check password","Passwords do not match.");
+   if(!/^\d{6}$/.test(pn))return toast("Check PIN","Recovery PIN must be exactly 6 digits.");
+   go.disabled=true;go.textContent="Securing…";
+   const dek=rnd(32),rk=newRK();
+   cfg={wraps:{password:await wrap(dek,p),pin:await wrap(dek,pn),recovery:await wrap(dek,normRK(rk))},fails:0,until:0};
+   saveCfg();S.dek=dek;S.notes=[];await saveNotes();
+   if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
+   await showRK(rk);notesView()}
+  else{go.disabled=true;go.textContent="Unlocking…";
+   const d=await tryUnlock("password",p,"master password");
+   if(d){S.dek=d;S.notes=await loadNotes();notesView()}else{go.disabled=false;go.textContent="Unlock";$("#pw").value=""}}};
+ $("#pw").onkeydown=e=>{if(e.key==="Enter"&&!setup)go.click()};
+ if(!setup){$("#fg").onclick=recoveryMenu;$("#rs").onclick=factoryReset}
+ $("#rb").onclick=()=>$("#rf").click();$("#rf").onchange=restoreBackup}
+
+const recoveryMenu=()=>modal(`<h3>Recovery options</h3><button class="b" id="a">I remember my PIN (reset password)</button><button class="b" id="b">I remember my password (reset PIN)</button><button class="b" id="c">I have my recovery key</button><button class="b g" id="n">Cancel</button>`,
+ (o,d)=>{const g=f=>()=>{d();f()};o.querySelector("#a").onclick=g(()=>recover("pin","PIN",false));
+  o.querySelector("#b").onclick=g(resetPin);o.querySelector("#c").onclick=g(()=>recover("recovery","recovery key",true));o.querySelector("#n").onclick=()=>d()});
+
+async function recover(kind,label,needPin){
+ const v=await ask(needPin?"Recovery key":"Recovery PIN",needPin?"Enter your recovery key (XXXX-XXXX-XXXX-XXXX):":"Enter your 6-digit recovery PIN:",[needPin?"Recovery key":"6-digit PIN"],"Verify",needPin?"text":"password");
+ if(!v)return;const dek=await tryUnlock(kind,needPin?normRK(v[0]):v[0],label);if(!dek)return;
+ for(;;){const f=await ask("Set new password",needPin?"Choose a new password and a new PIN.":"Choose a new password. Leave the PIN empty to keep it.",["New password","Confirm password",needPin?"New 6-digit PIN":"New 6-digit PIN (optional)"],"Save");
+  if(!f)return;const[p1,p2,pn]=f;
+  if(p1.length<MINPW){await toast("Check password",`At least ${MINPW} characters.`);continue}
+  if(p1!==p2){await toast("Check password","Passwords do not match.");continue}
+  if((needPin||pn)&&!/^\d{6}$/.test(pn)){await toast("Check PIN","PIN must be exactly 6 digits.");continue}
+  cfg.wraps.password=await wrap(dek,p1);if(pn)cfg.wraps.pin=await wrap(dek,pn);saveCfg();
+  await toast("Updated","Unlock with your new password.");return}}
+
+async function resetPin(){
+ const v=await ask("Reset PIN","Enter your master password to set a new PIN:",["Master password"],"Verify");if(!v)return;
+ const dek=await tryUnlock("password",v[0],"master password");if(!dek)return;
+ for(;;){const f=await ask("Set new PIN","Choose a new 6-digit PIN:",["New 6-digit PIN","Confirm PIN"],"Save PIN");
+  if(!f)return;
+  if(!/^\d{6}$/.test(f[0])){await toast("Check PIN","PIN must be exactly 6 digits.");continue}
+  if(f[0]!==f[1]){await toast("Check PIN","PINs do not match.");continue}
+  cfg.wraps.pin=await wrap(dek,f[0]);saveCfg();await toast("Updated","Recovery PIN changed.");return}}
+
+async function factoryReset(){
+ const v=await ask("Reset app","This deletes all notes and resets password, PIN and recovery key. It cannot be undone.\n\nType RESET to confirm:",["Type RESET"],"Delete everything","text",true);
+ if(!v)return;if(v[0]!=="RESET")return toast("Not reset","Type RESET exactly, in capital letters.");
+ ["sn_cfg","sn_notes","sn_notes_bad"].forEach(k=>localStorage.removeItem(k));cfg={};lockView();toast("Reset done","Create a new master password.")}
+
+async function restoreBackup(e){
+ const f=e.target.files[0];e.target.value="";if(!f)return;
+ try{const o=JSON.parse(await f.text());if(o.app!=="securenotes"||!o.wraps||!o.wraps.password)throw 0;
+  const v=await ask("Restore backup","This replaces all data on this device with the backup. Continue?",[],"Restore","text",true);if(!v)return;
+  cfg={wraps:o.wraps,fails:0,until:0};saveCfg();
+  o.notes?localStorage.setItem("sn_notes",o.notes):localStorage.removeItem("sn_notes");
+  lockView();toast("Restored","Unlock with the password, PIN or key that was set when the backup was made.")}
+ catch{toast("Invalid file","This is not a Secure Notes backup file.")}}
+
+/* ---- notes ---- */
+function lock(){S.dek=null;S.notes=[];S.q="";lockView()}
+function notesView(){
+ const q=S.q.toLowerCase(),list=S.notes.map((n,i)=>[n,i]).filter(([n])=>!q||n.title.toLowerCase().includes(q)||n.content.toLowerCase().includes(q)).reverse();
+ app.innerHTML=`<div class="top"><h2>Secure Notes</h2><button class="b g s" id="bk">Backup</button><button class="b r s" id="lk">Lock</button></div>
+ <input id="q" placeholder="Search notes" value="${esc(S.q)}">
+ <div id="list">${list.length?list.map(([n,i])=>`<div class="note" data-i="${i}"><b>${esc(n.title)}</b><span>${esc(n.content.replace(/\n/g," ").slice(0,90))}</span><small>${esc(n.ts||"")}</small></div>`).join(""):`<div class="empty">${S.q?"No notes match your search.":"No notes yet. Tap New note to write your first."}</div>`}</div>
+ <button class="b add" id="new">+ New note</button>`;
+ $("#lk").onclick=lock;$("#new").onclick=()=>editView(-1);$("#bk").onclick=backup;
+ $("#q").oninput=e=>{S.q=e.target.value;const p=e.target.selectionStart;notesView();const i=$("#q");i.focus();i.setSelectionRange(p,p)};
+ $("#list").onclick=e=>{const n=e.target.closest(".note");if(n)editView(+n.dataset.i)}}
+
+function editView(i){
+ const n=i>=0?S.notes[i]:{title:"",content:""};
+ app.innerHTML=`<div class="top"><h2>${i>=0?"Edit note":"New note"}</h2>${i>=0?'<button class="b r s" id="del">Delete</button>':""}</div>
+ <div class="card" style="margin-top:0"><input id="t" placeholder="Title" value="${esc(n.title)}"><textarea id="c" placeholder="Write your note here…">${esc(n.content)}</textarea>
+ <div class="row"><button class="b g" id="cn">Cancel</button><button class="b" id="sv">Save note</button></div></div>`;
+ $("#cn").onclick=notesView;
+ $("#sv").onclick=async()=>{const t=$("#t").value.trim(),c=$("#c").value.trim();
+  if(!t||!c)return toast("Missing text","Add a title and some content.");
+  const ts=new Date().toLocaleString([], {dateStyle:"medium",timeStyle:"short"});
+  if(i>=0)S.notes[i]={title:t,content:c,ts};else S.notes.push({title:t,content:c,ts});
+  await saveNotes();notesView()};
+ if(i>=0)$("#del").onclick=async()=>{const v=await ask("Delete note",`Delete “${n.title}” permanently?`,[],"Delete","text",true);
+  if(v){S.notes.splice(i,1);await saveNotes();notesView()}}}
+
+function backup(){
+ const o={app:"securenotes",v:1,wraps:cfg.wraps,notes:localStorage.getItem("sn_notes")};
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(o)],{type:"application/json"}));
+ a.download="securenotes-backup-"+new Date().toISOString().slice(0,10)+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+ toast("Backup saved","The file is encrypted. You need your password, PIN or recovery key to open it after restoring.")}
+
+/* auto-lock after 60s in background */
+let hid;document.addEventListener("visibilitychange",()=>{if(document.hidden){hid=setTimeout(()=>{if(S.dek)lock()},60000)}else clearTimeout(hid)});
+
+lockView();
+if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
+</script>
+</body>
+</html>
